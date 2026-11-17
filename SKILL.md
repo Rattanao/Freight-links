@@ -68,6 +68,16 @@ rather than guessing blind. The B/L prefix itself (e.g. "HASL" for Heung-A) is
 auto-detected from the file, so a different carrier with the same layout shape
 usually needs no code changes at all.
 
+The other data columns are **auto-detected** too (`_detect_col()`, added 2026-11-02), each
+from the column where its own pattern appears most often; the old number is the fallback:
+- PKGS/DESC: `143 RO (ROLL(s))`, default column 10.
+- KGM/MTQ: `6,953.000 KGM`, default column 16.
+- The `1)…4)` rule lines, default column 15.
+
+The SAWASDEE SPICA 2610S MANIFEST (Union World) prints them at columns 6, 12 and 11. With the
+fixed numbers, every B/L came out with empty package, G.W., measurement and description. All
+17 earlier jobs gave identical reports after the change.
+
 The marks/container column specifically is **auto-detected** too
 (`detect_marks_col()`), not hardcoded to 5 — some MANIFEST exports (confirmed on a real
 Heung-A KMTC file) put the actual data one column to the right of where the header
@@ -147,6 +157,9 @@ full worked example of each:
   header x, since one hahm page sits ~6pt further left. The block stops 6pt above `TOTAL` because
   the `12,437.740 KGS.` total sits just above it. Result: 8/8 B/Ls passed. This also fixed a
   false CONSIGNEE/DESC flag on hahm B/L 801096. The other 17 jobs were identical cell for cell.
+  The header STATUS `*** ลากตู้ ***` also comes out garbled (`ลากตต` in pymupdf, `ลากตตต` in pdf.js), so
+  it wasn't counted as CY. `ลาก` + 1–3 `ต` now maps back to `ลากตู้`, in both Python and JS. All 19 jobs
+  were unchanged.
 - **Layout F** (`parse_enter_layout_f()`): CMS Logistics "INBOUND CARGO MANIFEST" —
   page 1 is a cover letter (totals + "AS PER ATTACHED SHEET"), then per block: goods
   rows (marks x0<155 / pkgs <255 / desc <480 / KGS.+CBM ≥480), then `CONSIGNEE : <name>`
@@ -244,6 +257,11 @@ full worked example of each:
   - Container check: when ENTER lists more than one container for a B/L, the whole set must
     match MANIFEST.
   - MANIFEST STATUS lines like `LCL CONSIGNEE'S LABOUR` now count as STATUS, not DESC.
+  - Fixes from 2026-11-02 (SAWASDEE SPICA 2610S):
+    - The `G.W … KGS.` total sits about 3pt **above** the word `TOTAL`, so the last block now
+      ends 8pt before `TOTAL`. Before, the total leaked into the last B/L's CONSIGNEE.
+    - HB/L numbers can end in `-AU` + `WS`, not only `UW` + `S`, so containers are read from the
+      first line that starts like a container number (`^[A-Z]{4}\d`).
 
   Regression check: the Able, CMA, Cargoport, DSV, Gateway, MAC-NELS, Penanshin, Quality and
   hahm reports are identical to the previous script, cell for cell including fills.
@@ -307,9 +325,42 @@ full worked example of each:
   - Totals are `Total Packages : n` / `Total Weight Kg : n` / `Total Volume m3 : n`.
   - Without this parser the generic fallback read the container as `ASLC0126613` and merged marks with
     desc. Result: 7/7 B/Ls parsed, and the other jobs were identical cell for cell.
-  - FreeText notes on the table pages go to the first `CUSTOMS B/L NO` row below them.
+  - FreeText notes on the table pages go to the B/L whose block holds them (from the previous `____`
+    line down to its own). A red number like `70.915 KG` or `1.000 M3` replaces that B/L's G.W. or
+    MEAS. A note below a page's last `____` line applies to the whole document: text joins STATUS,
+    and a total-weight number is ignored. FreeText text is removed from the table rows.
+  - A goods block can run across a page break (`CONTINUE NEXT PAGE`). The rows after the page's last
+    `____` line are carried to the first block of the next page.
+  - `MEASUREMENT : 1.000 M3` can be one line or two.
+  - Fixes from the HEUNG-A HOCHIMINH 2613S job (2026-11-17), which apply to every job:
+    - In `detect_bl_prefix()`, a candidate must be letters followed directly by a digit. A wrapped
+      name like `PARTNERSHIP` in column 0 broke the common prefix, and the script fell back to HASLK
+      only. All HASLS and HASLJ B/Ls were silently dropped.
+    - In the MANIFEST container-type filter, the code must start with 2 digits (`22G0X1`). Before
+      this, `W560 EFA-V5ST …` was dropped from DESCRIPTION.
+    - Regression on 20 other jobs: 0 cell differences. **Not yet ported to the website `core.js`
+      copies.** Both fixes belong in every site (`detectBlPrefix`, the type-code regex).
   - Browser version: repo https://github.com/Rattanao/Freight-links (see "Check EDI Freight Links"
     under "Web version" below). Port any layout M change there too.
+
+- **Layout E** (`parse_enter_layout_e()`): Shipco Transport "CUSTOMS IMPORT MANIFEST" (added 2026-11-04;
+  the Shipco web page is repo https://github.com/Rattanao/check-edi-Shipco, port any layout E change to its
+  `docs/core.js` too). Gated on `ACTUAL CONSIGNEE` + `ARN NUMBER`. Anchor is the `CUSTOMS BL` label that repeats
+  in every block (x0 ~138); columns by x0: ACTUAL CONSIGNEE <130 | CUSTOMS BL/ARN/DESTINATION 130-195 |
+  MARKS 195-265 | PIECES 265-310 | PACKAGING + DESCRIPTION 310-448 | WEIGHT 448-512 | VOLUME >=512.
+  - **B/L number is printed on two lines in every block**: the base without its last character, then the
+    last character + suffix (`...0153` / `0`, `...0153` / `0A`). Always join the first two lines of that column.
+    The generic fallback cannot do this (it saw a B/L one character short as "missing from MANIFEST").
+  - **One file can bundle several containers** and a revised duplicate of one of them (`**REVISED**`). Container
+    is read from each document's first page (`CONTAINER NUMBER`, value on the next line) and carried over to its
+    other pages; declared totals (`TOTAL` / n / `n CBM` / `n KGS`, left column) are summed once per container;
+    a B/L that appears twice keeps the first copy.
+  - Only the left-column `TOTAL` ends a page. A `TOTAL G.W/T : ... KGS` line inside a MARKS cell must not (it hid
+    the blocks below it: 3 B/Ls reported as "no ENTER").
+  - PyMuPDF merges FreeText overlays (`***as attn***`, `**REVISED**`, document numbers) into the page text, so
+    lines inside an annotation rect are dropped before building marks/desc.
+  - `PLT` = PALLET in `PKG_KIND`. The footer `Shipco Transport (c) ...` is dropped from the consignee.
+  - Regression 2026-11-04 (`regress_all.py`): every other job identical cell for cell; only the Shipco job changed.
 
 - **Able (layout B variant) + MANIFEST as PDF** (added 2026-10-15). MANIFEST can now be a PDF
   (`MANIFEST*.pdf`, a landscape "CARGO MANIFEST" printout). `_pdf_manifest_rows()` turns it into the
@@ -355,6 +406,16 @@ positions before touching the parser — don't guess blind.
 
 These were fixed through direct user feedback; treat them as settled defaults for
 this report type, not something to re-decide each time.
+
+- **M/F or MF = MANIFEST** in the user's wording.
+- **Scope: report only B/Ls that are in ENTER** (user rule 2026-11-06, applies to every
+  EDI/MF-check tool and web). A whole-vessel M/F's other B/Ls are not written into the
+  results; `build_edi.py` does this by default (`--all` shows everything), and the web
+  page (`docs/core.js` `filterToEnterMasters`) does the same. A B/L in ENTER but missing
+  from M/F still gets its critical red row.
+- **WOODEN CASE ≠ CASE**: `canon_pkg()` keeps WOODEN CASE as its own kind, and the
+  packaging comparison never treats CASE and WOODEN CASE as the same (user-confirmed on
+  933329J: ENTER "2 WOODEN CASES" vs M/F "CASE" must be flagged).
 
 - **Font:** Aptos Narrow, size 9, throughout the whole sheet.
 - **Background:** white unless there's a specific reason to color a cell — color
@@ -476,7 +537,7 @@ sums equal ENTER's own total). Macpro has no sample file.
 
 **Rule changes must reach every website too.** Each forwarder site (rattanao.github.io/<name>:
 Cargoport, check-edi-AGN/Able/DSV/Quality/Shipco, Gateway, LX-Pantos, M-CORP, MAC-NELS,
-Penanshin, Planet, Union-world, CMS, Eastern-Air, Sinotrans, Freight-links) has its own `core.js` JS port, and the hub
+Penanshin, Planet, Union-world, CMS, Eastern-Air, Sinotrans, Freight-links, Handle-inter) has its own `core.js` JS port, and the hub
 **Check-MNF-Forwarder** carries a further copy of every tool under `tools/<name>/core.js`. A rule
 or reading fix in `build_edi.py` is not done until it is ported to all of them (they share the same
 function shapes: `checkMovement`, `extractTransitPhrase`, `parseManifest`'s `END` check,
@@ -704,7 +765,7 @@ https://rattanao.github.io/Eastern-Air/ (Pages: `main` / root, enabled 2026-10-2
 
 **Check EDI Sinotrans** is another sibling page: repo `Rattanao/Sinotrans` (local folder
 `Downloads/check edi-Sinotrans`, which is also the job folder; pushed 2026-10-27), page at
-https://rattanao.github.io/Sinotrans/ once Pages is enabled (Settings → Pages → `main` / root).
+https://rattanao.github.io/Sinotrans/ (Pages: `main` / root, enabled 2026-10-27).
 - `docs/core.js` is the LX Pantos port (taken after its 2026-10-26 TRANSHIPMENT commit). Its ENTER
   parser is replaced by a JS version of layout L. `isSinoForm()` / `isSinoPage()` look for
   `MB/L NO` + `ISSUED D/O AS FOLLOWING` + `MARKS & NOS.` + `CONTR NO.`, and the global is
@@ -738,6 +799,26 @@ https://rattanao.github.io/Freight-links/ once Pages is enabled (Settings → Pa
   It was tested in the browser, including the Excel export.
 - The repo's `build_edi.py` is the skill copy, with real B/L and container numbers replaced by
   made-up ones. Across all 19 jobs, its reports were identical to the skill copy's.
+- The page is **not** in the Check-MNF-Forwarder hub yet.
+
+**Check EDI Handle Inter** is another sibling page: repo `Rattanao/Handle-inter` (local folder
+`Downloads/check edi-Handle inter`, which is also the job folder; pushed 2026-10-27), page at
+https://rattanao.github.io/Handle-inter/ once Pages is enabled (Settings → Pages → `main` / root).
+- `docs/core.js` is the Sinotrans port. Its ENTER parser is replaced by a JS version of layout D with
+  the Handle edges (`HANDLE_EDGES`, shifted by each page's `QUANTITY` header x). `isHandleForm()`
+  checks each page for `[FM-CS-01-05]` + `B/L CHANGE NO.`, and only those pages are read, so the one
+  Handle page in the hahm bundle is read correctly. The global is `window.CheckHandle`. The header
+  uses the same Heung A Line logo (`docs/assets/hal-logo.png`). Download name: `EDI Handle Inter.xlsx`.
+- Rebuild `core.js` by taking the Sinotrans `core.js` and replacing everything from
+  `// ───── 2) ENTER.pdf` up to `// ───── 3) รายงาน` with the Handle section. Don't hand-merge the
+  shared report code.
+- 2026-10-27 parity check against `build_edi.py` on the SAWASDEE SPICA 2609S job: 252 of 252 cells
+  matched (values and fills), without a SHED and with `--shed 2813`. The page rejects the ENTERs of
+  all 19 other forwarder jobs. It was tested in the browser, including the reject message and the
+  Excel export.
+- The repo's `build_edi.py` is the skill copy, with real B/L and container numbers replaced by
+  made-up ones. Its report was identical to the skill copy's (0 cell diffs).
+- `gh` is not installed on this PC, so Pages has to be switched on by the user in the repo settings.
 - The page is **not** in the Check-MNF-Forwarder hub yet.
 
 ## Reference

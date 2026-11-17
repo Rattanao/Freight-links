@@ -291,7 +291,7 @@ def compute_extra_checks(m, e):
     return out
 
 
-PKG_KIND = {'CS': 'CASE', 'PX': 'PALLET', 'PL': 'PALLET', 'CT': 'CARTON', 'CTN': 'CARTON',
+PKG_KIND = {'CS': 'CASE', 'PX': 'PALLET', 'PL': 'PALLET', 'PLT': 'PALLET', 'CT': 'CARTON', 'CTN': 'CARTON',
             'BX': 'BOX', 'PK': 'PACKAGE', 'PKG': 'PACKAGE', 'SX': 'SET', 'DR': 'DRUM',
             'RO': 'ROLL', 'RL': 'ROLL', 'BG': 'BAG', 'BE': 'BALE', 'BL': 'BALE',
             'CR': 'CRATE', 'UN': 'UNIT', 'PC': 'PIECE'}
@@ -306,7 +306,7 @@ def canon_pkg(s):
     for w in ('WOODEN CASE', 'PALLET', 'CARTON', 'PACKAGE', 'CASE', 'BOX', 'SET', 'DRUM',
               'ROLL', 'BAG', 'BALE', 'CRATE', 'UNIT', 'PIECE', 'SKID', 'BUNDLE'):
         if w in u:
-            return w   # WOODEN CASE ≠ CASE — ลังไม้กับ CASE ไม่ใช่ชนิดเดียวกัน ต้องแจ้งไม่ตรง
+            return w   # WOODEN CASE ≠ CASE — ผู้ใช้ยืนยัน 2026-11-06 (933329J: ENTER 2 WOODEN CASES / M/F CASE)
     m = re.match(r'^\s*[\d,]*\s*([A-Z]{2,3})\b', u)
     if m and m.group(1) in PKG_KIND:
         return PKG_KIND[m.group(1)]
@@ -428,7 +428,9 @@ def detect_bl_prefix(rows):
         if isinstance(v, float):
             continue
         s = str(v).strip()
-        m = re.match(r'^([A-Z]{3,8})[A-Z0-9]{5,}$', s)
+        # ตัวอักษรนำต้องตามด้วยตัวเลขทันที — ข้อความชื่อบริษัทที่ตัดบรรทัดมาอยู่คอลัมน์ 0 (เช่น 'PARTNERSHIP')
+        # เคยถูกนับเป็น prefix ทำให้ longest-common-prefix พังแล้วตกไปใช้แค่ HASLK ตัวเดียว (HASLS/HASLJ หลุดหมด)
+        m = re.match(r'^([A-Z]{3,8})\d[A-Z0-9]{4,}$', s)
         if m:
             cand.append(m.group(1))
     if cand:
@@ -446,7 +448,7 @@ _MARKS_COL_LINE_RE = re.compile(r'^\d+\.\s*[A-Z]{4}\d{6,7}')
 
 
 def detect_marks_col(rows):
-    """เดาคอลัมน์ marks+container number จากตำแหน่งที่พบแพทเทิร์นเลขตู้ '1. HALU5202915' บ่อยที่สุด —
+    """เดาคอลัมน์ marks+container number จากตำแหน่งที่พบแพทเทิร์นเลขตู้ '1. HALU7301320' บ่อยที่สุด —
        บางไฟล์ (แม้เทมเพลตหน้าตาเดียวกัน) คอลัมน์นี้เลื่อนไป 1 ช่องจากที่คอมเมนต์เดิมไว้ (5) เพราะขอบเขต
        merge เซลล์หัวตาราง 'MARKS AND NUMBERS'/'CONTAINER NO.' ไม่ตรงกับคอลัมน์ข้อมูลจริงเป๊ะเสมอไป —
        เดาจากข้อมูลจริงแทนเดาจากตำแหน่งหัวตาราง กันพังเงียบๆ เมื่อเจอไฟล์ที่เลื่อนคอลัมน์."""
@@ -456,6 +458,23 @@ def detect_marks_col(rows):
             if _MARKS_COL_LINE_RE.match(str(v).strip()):
                 counts[idx] += 1
     return counts.most_common(1)[0][0] if counts else 5
+
+
+# คอลัมน์ข้อมูลอื่นของ MANIFEST ก็เลื่อนได้เหมือน MARKS — เช่น MANIFEST ของ SAWASDEE SPICA 2610S (Union World
+# 2026-11-02) พิมพ์ PKGS/DESC ที่คอลัมน์ 6 (ปกติ 10), 1)…4) กฎเพิ่มเติมที่ 11 (ปกติ 15), KGM/MTQ ที่ 12 (ปกติ 16)
+# เดาจากข้อมูลจริงทีละคอลัมน์ ถ้าไม่พบแพทเทิร์นเลยใช้ค่าเดิม
+_DESC_COL_LINE_RE = re.compile(r'^[\d,]+\s+[A-Z]{2}\s*\(')            # '143 RO (ROLL(s))'
+_WT_COL_LINE_RE = re.compile(r'^[\d,]+\.?\d*\s*(KGM|MTQ)$', re.I)     # '6,953.000 KGM' / '16.000 MTQ'
+_RULE_COL_LINE_RE = re.compile(r'^[1-4]\)\s*(SHED|ประเทศ|CARGO\s*MOVEMENT|TAX\s*ID)', re.I)
+
+
+def _detect_col(rows, pat, default):
+    counts = Counter()
+    for row in rows:
+        for idx, v in enumerate(row):
+            if pat.match(str(v).strip()):
+                counts[idx] += 1
+    return counts.most_common(1)[0][0] if counts else default
 
 
 def _cell(row, i):
@@ -513,6 +532,9 @@ def parse_manifest(path):
         rows = [sh.row_values(r) for r in range(sh.nrows)]
     BL_RE = detect_bl_prefix(rows)
     MARKS_COL = detect_marks_col(rows)
+    DESC_COL = _detect_col(rows, _DESC_COL_LINE_RE, 10)
+    WT_COL = _detect_col(rows, _WT_COL_LINE_RE, 16)
+    RULE_COL = _detect_col(rows, _RULE_COL_LINE_RE, 15)
 
     vessel = ''
     declared = {}   # ยอดรวมที่ MANIFEST ระบุเอง (GRAND TOTAL: ...) ถ้ามี
@@ -558,7 +580,7 @@ def parse_manifest(path):
         if not BL_RE.match(bl):
             i += 1
             continue
-        rec = {'bl': bl, 'pkg_hdr': _cell(rows[i], 10), 'gw': _cell(rows[i], 16),
+        rec = {'bl': bl, 'pkg_hdr': _cell(rows[i], DESC_COL), 'gw': _cell(rows[i], WT_COL),
                'cons': '', 'notify': '', 'cont': [], 'status': '', 'meas': '',
                'marks': [], 'desc': [], 'transit': '', 'dg': '', 'reefer': '',
                'port_discharge': port_discharge_at[i],
@@ -580,7 +602,7 @@ def parse_manifest(path):
             # — เช็คทุกคอลัมน์ในแถว ไม่งั้นบล็อก B/L สุดท้ายจะดูดข้อความสรุปยอดปนเข้า marks ไปเงียบๆ
             # คอลัมน์ MARKS / DESCRIPTION (10) ใช้แบบเข้มกว่า (END_CARGO): ข้อความสินค้าจริงขึ้นต้นด้วย TOTAL ได้
             # (เช่น marks 'TOTAL 4 CTNS ONLY') — ถ้านับเป็นท้ายบล็อก บรรทัดที่เหลือรวมเลขตู้ '1. HLHU...' จะหายเงียบๆ
-            if any((END_CARGO if k in (MARKS_COL, 10) else END).match(_cell(rows[j], k))
+            if any((END_CARGO if k in (MARKS_COL, DESC_COL) else END).match(_cell(rows[j], k))
                    for k in range(len(rows[j]))):
                 j += 1
                 break
@@ -601,12 +623,12 @@ def parse_manifest(path):
                     rec['cont'].append(mm.group(1))
                 elif not re.match(r'^\d+\.\s*$', c5):
                     rec['marks'].append(c5)
-            for cc in (_cell(rows[j], MARKS_COL), _cell(rows[j], 10)):
+            for cc in (_cell(rows[j], MARKS_COL), _cell(rows[j], DESC_COL)):
                 if cc and DG_RE.search(cc) and not rec['dg']:
                     rec['dg'] = find_dg(cc)
                 if cc and re.search(r'REEFER|TEMP|อุณหภูมิ', cc, re.I) and not rec['reefer']:
                     rec['reefer'] = find_temp(cc)
-            c10 = _cell(rows[j], 10)
+            c10 = _cell(rows[j], DESC_COL)
             if c10:
                 u = c10.upper()
                 # DG/REEFER/TRANSIT ถูกดึงไปเก็บเป็นช่องแยกไว้แล้ว (ใช้ตรวจ/ไฮไลต์เฉพาะจุด) แต่ "ห้าม
@@ -628,17 +650,18 @@ def parse_manifest(path):
                                                              and re.fullmatch(r"\S+\s+CONSIGNEE'?S\s+LABOU?R", u))):
                     rec['status'] = c10
                 # รหัสประเภทตู้ ISO (45G0X1, 22G1) สั้นไม่เกิน 6 ตัว — ห้ามกินเลข invoice อย่าง 'V266411' (DSV)
-                elif re.match(r'^\d{0,2}[A-Z]\d[A-Z0-9]{1,3}(?:\s|$)', u) or 'PART CNTR' in u \
+                # และต้องขึ้นต้นด้วยเลขขนาดตู้ 2 หลักเสมอ — บรรทัดสินค้าอย่าง 'W560 EFA-V5ST …' (Freight Links) เคยหลุดหาย
+                elif re.match(r'^\d{2}[A-Z]\d[A-Z0-9]{1,3}(?:\s|$)', u) or 'PART CNTR' in u \
                         or re.match(r'^[\d,]+\s*(PK|CS|PX|CT|BX|SX|BE|DR|RO|BG)\b', u):
                     pass
                 else:
                     rec['desc'].append(c10)
-            c16 = _cell(rows[j], 16)
+            c16 = _cell(rows[j], WT_COL)
             if c16 and 'MTQ' in c16.upper() and not rec['meas']:
                 rec['meas'] = c16
             # 4 ช่องกฎเพิ่มเติม (col 15): "1) SHED NO. ####" / "2) ประเทศปลายทาง (XX)" /
             # "3) CARGO MOVEMENT (X)" / "4) TAX ID: (ชื่อ)" — พิมพ์เป็น 4 บรรทัดเรียงกันในบล็อกเดียวกัน
-            c15 = _cell(rows[j], 15)
+            c15 = _cell(rows[j], RULE_COL)
             if c15:
                 if c15.startswith('1)') and not rec['shed_no']:
                     msh = re.search(r'\d{3,4}', c15)
@@ -725,10 +748,10 @@ def parse_enter(path, bl_re):
                 rec['status'] = (rec['status'] + ' ' + txt).strip()
 
         # บางครั้งลูกค้าพิมพ์ข้อความเดียวครอบคลุมทั้งช่วง B/L ย่อย เช่น
-        # "HASLK01262506564-T    STATUS :เปิดตู้เข้าโกดัง" หมายถึงตั้งแต่ B/L ฐาน (682) ถึงตัวอักษร
+        # "HASL000000000000-T    STATUS :เปิดตู้เข้าโกดัง" หมายถึงตั้งแต่ B/L ฐาน (682) ถึงตัวอักษร
         # ต่อท้าย T (682A,682B,...,682T) ทั้งหมด ไม่ใช่แค่บล็อกที่อยู่ใกล้ตำแหน่งนั้นที่สุด — บางครั้งก็
         # เขียนกลับด้าน คือคำสั่งมาก่อน แล้วค่อยตามด้วย "ฐาน-ตัวอักษรจบ" ท้ายสุด เช่น
-        # "เปิดตู้เข้าโกดัง HASLK01262946186-S" (หมายถึง 400 ถึง 400S ทั้งหมด) จับทั้งสองทิศ
+        # "เปิดตู้เข้าโกดัง HASL000000000000-S" (หมายถึง 400 ถึง 400S ทั้งหมด) จับทั้งสองทิศ
         RANGE_RE = re.compile(r'^([A-Z0-9]{6,}?)-([A-Z])\s+(.+)$', re.S)
         RANGE_RE2 = re.compile(r'^(.+?)\s+([A-Z0-9]{6,}?)-([A-Z])$', re.S)
 
@@ -967,7 +990,7 @@ def parse_enter(path, bl_re):
     mvnote_re = re.compile(r'CARGO\s*MOVEMENT\s*=?\s*([0-9A-Z])\b|\bCODE\s*([0-9])\b', re.I)
     for k in idx2:
         end = k + 2
-        # Able พิมพ์ตัวอักษรต่อท้าย B/L แยกเป็นอีกข้อความ ('HASLK01260524120' แล้ว 'A' แถวเดียวกัน)
+        # Able พิมพ์ตัวอักษรต่อท้าย B/L แยกเป็นอีกข้อความ ('HASL000000000000' แล้ว 'A' แถวเดียวกัน)
         if end < len(lines) and re.fullmatch(r'[A-Z]{1,2}', lines[end].strip()) \
                 and k + 1 < len(lines) and bl_re.match(lines[k + 1].strip()):
             end += 1
@@ -1073,7 +1096,7 @@ def parse_enter(path, bl_re):
     # เลย์เอาต์แบบที่ 3 ("AMENDMENT" ของ Cargoport): ตารางจริงมีคอลัมน์ HB/L NO / MARKS & NUMBERS /
     # QUANTITY / DESCRIPTION / CONSIGNEE / GROSS WEIGHT+MEASUREMENT / D/O NO. แยกกันชัดเจนตามตำแหน่ง
     # x0 — แต่เลข B/L ย่อยถูกพิมพ์เป็น "เลขฐาน" กับ "ตัวอักษรต่อท้าย" คนละบรรทัดในคอลัมน์เดียวกัน
-    # (เช่น 'HASLS21266308271' บรรทัดหนึ่ง แล้ว 'A' อีกบรรทัดถัดมา) ไม่มี anchor 'B/L NO. :' หรือ
+    # (เช่น 'HASL000000000000' บรรทัดหนึ่ง แล้ว 'A' อีกบรรทัดถัดมา) ไม่มี anchor 'B/L NO. :' หรือ
     # 'CONSIGNEE :' แบบ layout A/B เลย ต้องตรวจจาก x0 ของคอลัมน์ HB/L NO โดยตรง — ดู
     # parse_enter_layout_c() และ references/format-notes.md
     ENT_C = parse_enter_layout_c(doc, bl_re, ent_annot)
@@ -1159,10 +1182,20 @@ def parse_enter(path, bl_re):
         rec['low_confidence'] = not layout_m_trusted
         ENT[bl] = rec
 
+    # เลย์เอาต์แบบที่ E ('CUSTOMS IMPORT MANIFEST' ของ Shipco Transport) — ดู parse_enter_layout_e()
+    ENT_E = parse_enter_layout_e(doc, bl_re, ent_annot)
+    layout_e_trusted = _trusted(ENT_E[1], ENT_E[2])
+    if ENT_E[3]:    # ยอดรวมของเอกสาร Shipco รวมทุกตู้ในไฟล์ (ตู้ละ 1 ครั้ง) แทน regex ทั่วไปที่จับได้แค่เอกสารแรก
+        declared = ENT_E[3]
+    for bl, rec in ENT_E[0].items():
+        rec['low_confidence'] = not layout_e_trusted
+        ENT[bl] = rec
+
     # เติมด้วยตัวอ่านสำรองทั่วไปสำหรับ B/L ที่ layout A/B/C/D ที่รู้จักหาไม่เจอ (ทั้งเอกสาร ไม่ใช่แค่ตอน
     # ENT ว่างเปล่าทั้งหมด) — เอกสารผสมหลาย layout ต้องพึ่ง fallback เฉพาะหน้าที่ไม่ตรงทั้ง 4 แบบ
     for bl, rec in parse_enter_generic(doc, bl_re, ent_annot).items():
-        if bl not in ENT and not _li_junk(bl) and not _lk_junk(bl):
+        if bl not in ENT and not any(k.startswith(bl) or bl.startswith(k) for k in ENT) \
+                and not _li_junk(bl) and not _lk_junk(bl):
             ENT[bl] = rec
 
     for rec in ENT.values():
@@ -1303,7 +1336,9 @@ def _page_lines(page):
     """คืน [(y, x, text)] ของทุกบรรทัดในหน้า — ถ้าข้อความทั้งหน้าถูกวาดแบบหมุน 90° (หน้า portrait แต่
        เนื้อหาเป็นแนวนอน, page.rotation ยังเป็น 0 — พบใน ENTER ของ AGN บางไฟล์) จะหมุนพิกัดกลับให้เป็น
        แนวอ่านปกติก่อน ไม่งั้นคอลัมน์ตาม x0 จะสลับเป็นแนว y ทั้งหมด."""
-    W, H = page.rect.width, page.rect.height
+    # พิกัดข้อความของ PyMuPDF อยู่บนหน้า "ก่อนหมุน" เสมอ — ต้องใช้ขนาด mediabox ไม่ใช่ page.rect ที่หมุนตาม
+    # /Rotate แล้ว (ไฟล์ AGN บางไฟล์ตั้ง /Rotate 90 ด้วย นอกเหนือจากวาดข้อความแนวตั้ง — 2026-11-06)
+    W, H = page.mediabox.width, page.mediabox.height
     lines = [l for b in page.get_text('dict')['blocks'] for l in b.get('lines', [])]
     dirs = Counter(tuple(round(v) for v in l['dir']) for l in lines)
     rot = dirs.most_common(1)[0][0] if dirs else (1, 0)
@@ -1459,7 +1494,7 @@ def parse_enter_layout_f(doc, bl_re, ent_annot):
 # 'B/L CHANGED:' (x~260) เลข B/L ย่อยอยู่แถวเดียวกันที่ x~375; 'STATUS: "..." CY ...' (x~292, y~367).
 # ตารางสินค้าใต้หัว 'Mark & Numbers' / 'PKGS TYPE' / 'DESCRIPTION OF GOODS' / 'WT & DIMS':
 #   Marks x<175 | Pkgs 175-255 ('40   Carton') | Desc 255-495 | KGS แล้ว CBM x>=495
-# บรรทัดเลขตู้ 'SKHU1857320 / 40'HC' อยู่ท้ายคอลัมน์ Desc — แยกออกเป็น cont ไม่นับเป็น desc.
+# บรรทัดเลขตู้ 'SKHU4288146 / 40'HC' อยู่ท้ายคอลัมน์ Desc — แยกออกเป็น cont ไม่นับเป็น desc.
 # ตัดท้ายหน้าที่ 'DSV Standard Terms and Conditions'.
 _LG_MARKS_MAX, _LG_PKG_MAX, _LG_DESC_MAX = 175, 255, 495
 _LG_CONT_LINE = re.compile(r'^[A-Z]{4}\d{7}\s*/\s*\d{2}\'?\s*[A-Z]{0,2}\s*$')
@@ -1523,7 +1558,7 @@ def parse_enter_layout_g(doc, bl_re, ent_annot):
 
 # ═══════════ 2j) ENTER.pdf — เลย์เอาต์แบบที่ 10: 'AMENDMENT OF MANIFEST OF' ของ LX PANTOS ═══════════
 # หน้าละ 1 B/L (ลูกค้ามักส่งไฟล์ละ 1 หน้า — รวมเป็น PDF เดียวก่อนรัน). ต่อหน้า:
-#   'B/L NO.' (x~40) ': HASLK02261100406' (x~88, ขึ้นต้นด้วย ': ')
+#   'B/L NO.' (x~40) ': HASL000000000000' (x~88, ขึ้นต้นด้วย ': ')
 #   หัว 'MARK' (x~40) / 'NO PACKAGES' (x~200) / 'DESCRIPTION OF GOODS' (x~340)
 #   แถวสินค้า: marks x<195 | '10 PACKAGES' 195–335 | desc ≥335
 #   แถว '(W:' : G.W. '8,086.000' อยู่ระหว่าง '(W:' กับ 'KGS./M :' และ MEAS '8.000' อยู่ก่อน 'CBM.)'
@@ -1592,10 +1627,10 @@ def parse_enter_layout_j(doc, bl_re, ent_annot):
 
 # ═══════════ 2l) ENTER.pdf — เลย์เอาต์แบบที่ 12: จดหมายแก้ MANIFEST ของ SINOTRANS ═══════════
 # หน้าละ 1 B/L (มีหน้าว่างคั่น). ต่อหน้า:
-#   'MB/L NO. :    HASLC01261622429A' (x~22) / 'CNEE :  <ชื่อ>' (x~29) / 'ISSUED D/O AS FOLLOWING:'
+#   'MB/L NO. :    HASL0000000000000' (x~22) / 'CNEE :  <ชื่อ>' (x~29) / 'ISSUED D/O AS FOLLOWING:'
 #   หัว 'MARKS & NOS.' (x~24) / 'QUANTITY' (x~169) / 'DESCRIPTION OF GOODS' (x~275)
 #   แถวสินค้า: marks x<165 | '6  PALLETS' 165–265 | desc ≥265 — ลงไปถึงแถว 'CONTR NO.'
-#   'SKHU0040152 / 40' HQ' (x~101 แถว CONTR NO.) / 'G.W.     :     670.00     KGS' (x~326)
+#   'SKHU4288146 / 40' HQ' (x~101 แถว CONTR NO.) / 'G.W.     :     670.00     KGS' (x~326)
 #   'CBM      :' (x~327) แล้วค่า '6.00    CBM' (x~381) / 'STATUS      :' + 'CY/CY' (x~101)
 # เลข B/L บางหน้าพิมพ์ตัวนำซ้ำ ('HHASLC...') — ตัดตัวอักษรนำทิ้งจนแมตช์ bl_re.
 _LL_MARKS_MAX, _LL_PKG_MAX = 165, 265
@@ -1656,7 +1691,7 @@ def parse_enter_layout_l(doc, bl_re, ent_annot):
 # หน้า 1 = จดหมายปะหน้า ('OBL NO : <master B/L>') มีช่องติ๊ก [ X ] CY / UNSTUFFING INTO GODOWN / … และ
 # FreeText STATUS ('**เร่งเปิดตู้เข้าโกดัง', 'จ่ายเงินกทม. Do รับแหลม') ที่ใช้กับทุก B/L — หน้านี้ไม่มี anchor
 # เลข B/L ตัวสแกน annotation ทั่วไปจึงข้ามทิ้ง ต้องอ่านเองที่นี่.
-# หน้าถัดไป: หัว 'Container No' : 'SKHU4816940 - 40 FT' (x~99, ใช้ทั้งหน้า), หัวตาราง 'MARKINGS & NOS' (x~37) /
+# หน้าถัดไป: หัว 'Container No' : 'SKHU4288146 - 40 FT' (x~99, ใช้ทั้งหน้า), หัวตาราง 'MARKINGS & NOS' (x~37) /
 # 'NO OF PACKAGES' (x~230) / 'DESCRIPTION OF GOODS' (x~388). ต่อบล็อก: แถวสินค้า แล้ว
 #   'CUSTOMS B/L NO <B/L>' / 'CONSIGNEE :' + ชื่อ (x~125) / 'GROSS WEIGHT : 103.00 KG' + 'MEASUREMENT :' + '0.940 M3'
 #   แล้วเส้น '_____' ปิดบล็อก. ยอดรวม 'Total Packages : n PACKAGES' / 'Total Weight Kg' / 'Total Volume m3'.
@@ -1684,12 +1719,19 @@ def parse_enter_layout_m(doc, bl_re, ent_annot):
                 txt = re.sub(r'\s+', ' ', a.info.get('content', '')).strip()
                 if len(txt) > 1:
                     doc_status.append(txt)
-    doc_status = ' '.join(doc_status)
-    ENT, n_anchor = {}, 0
+    ENT, n_anchor, carry = {}, 0, []
+    block_annot = {}   # bl -> FreeText บนหน้าตารางที่อยู่ในช่วงบล็อกของ B/L นั้น
     for p in range(doc.page_count):
-        items = sorted((y, x, t.strip()) for y, x, t in _page_lines(doc[p]))
+        # FreeText ถูกวาดเป็นข้อความบนหน้าด้วย — ตัดออกจากเนื้อหาตาราง แล้วอ่านแยกจาก annots()
+        annots = [(a.rect.y0, re.sub(r'\s+', ' ', a.info.get('content', '')).strip())
+                  for a in (doc[p].annots() or []) if a.type[1] == 'FreeText']
+        annots = [(y, t) for y, t in annots if len(t) > 1]
+        ann_txt = {t for y, t in annots}
+        items = sorted((y, x, t.strip()) for y, x, t in _page_lines(doc[p])
+                       if re.sub(r'\s+', ' ', t).strip() not in ann_txt)
         hdr_y = next((y for y, x, t in items if re.match(r'^MARKINGS\s*&\s*NOS', t, re.I)), None)
         if hdr_y is None:
+            carry = []
             continue
         pkg_x = next((x for y, x, t in items if abs(y - hdr_y) < 3 and t.upper().startswith('NO OF PACK')), 225)
         desc_x = next((x for y, x, t in items if abs(y - hdr_y) < 3 and t.upper().startswith('DESCRIPTION')), 380)
@@ -1697,34 +1739,23 @@ def parse_enter_layout_m(doc, bl_re, ent_annot):
         cm = next((CONT_RE.search(t) for y, x, t in items if cy is not None and abs(y - cy) < 3
                    and CONT_RE.search(t)), None)
         cont = cm.group(0) if cm else ''
-        start = hdr_y + 3
+        is_sep = lambda t: re.match(r'^_{5,}$', t)
+        # บล็อกที่แถวสินค้าค้างท้ายหน้าก่อน ('CONTINUE NEXT PAGE') ยกมาต่อหน้าบล็อกแรกของหน้านี้
+        items = carry + [r for r in items if r[0] > hdr_y + 3]
+        carry = []
+        start = -1e9
         anchors = [r for r in items if re.match(r'^CUSTOMS\s+B/L\s+NO\b', r[2], re.I)]
-        # FreeText บนหน้าตาราง: แถว 'CUSTOMS B/L NO' ไม่ขึ้นต้นด้วยเลข B/L ตัวสแกนทั่วไปจึงไม่เห็น — ผูกกับ
-        # แถว B/L แรกที่อยู่ใต้ annotation (เลข B/L พิมพ์ท้ายบล็อกสินค้าของตัวเอง)
-        page_annot = {}
-        for a in (doc[p].annots() or []):
-            txt = re.sub(r'\s+', ' ', a.info.get('content', '')).strip() if a.type[1] == 'FreeText' else ''
-            if len(txt) <= 1 or not anchors:
-                continue
-            ay = a.rect.y0
-            by_ = min((r for r in anchors if r[0] > ay - 5), default=anchors[-1])
-            k = re.sub(r'^CUSTOMS\s+B/L\s+NO\s*:?\s*', '', by_[2], flags=re.I).split()
-            r_ = page_annot.setdefault(k[0].upper() if k else '', {})
-            if DG_RE.search(txt):
-                r_['dg'] = find_dg(txt)
-            elif re.search(r'REEFER|TEMP|อุณหภูมิ', txt, re.I):
-                r_['reefer'] = find_temp(txt)
-            elif TRANSIT_RE.search(txt):
-                r_['transit'] = txt
-            else:
-                r_['status'] = (r_.get('status', '') + ' ' + txt).strip()
+        last_sep = -1e9
         for by, bx, bt in anchors:
             n_anchor += 1
             bl = re.sub(r'^CUSTOMS\s+B/L\s+NO\s*:?\s*', '', bt, flags=re.I).split()
             bl = bl[0].upper() if bl else ''
-            body = [(y, x, t) for y, x, t in items if start < y < by - 2 and not re.match(r'^_{5,}$', t)]
-            sep_y = min((y for y, x, t in items if y > by and re.match(r'^_{5,}$', t)), default=by + 40)
-            start = sep_y + 2
+            body = [(y, x, t) for y, x, t in items if start < y < by - 2 and not is_sep(t)]
+            sep_y = min((y for y, x, t in items if y > by and is_sep(t)), default=by + 40)
+            blk_start, start, last_sep = start, sep_y + 2, sep_y
+            # FreeText ที่อยู่ในช่วงบล็อกนี้ (ตั้งแต่เส้นคั่นก่อนหน้าถึงเส้นคั่นของบล็อกเอง) เป็นของ B/L นี้ —
+            # เช่นน้ำหนักที่ลูกค้าแก้ด้วยสีแดง '70.915 KG' ข้างแถว GROSS WEIGHT
+            block_annot.setdefault(bl, []).extend(t for y, t in annots if blk_start < y < sep_y)
             if not bl_re.match(bl):
                 continue
             tail = [(y, x, t) for y, x, t in items if by + 2 < y < sep_y - 2]
@@ -1732,7 +1763,10 @@ def parse_enter_layout_m(doc, bl_re, ent_annot):
                             and any(abs(y - yy) < 3 and re.match(r'^CONSIGNEE\s*:?$', tt, re.I) for yy, xx, tt in tail))
             gw = next((num(re.sub(r'^GROSS\s+WEIGHT\s*:', '', t, flags=re.I)) for y, x, t in tail
                        if re.match(r'^GROSS\s+WEIGHT', t, re.I)), None)
-            meas = next((num(t) for y, x, t in tail if re.match(r'^[\d,.]+\s*M3$', t, re.I)), None)
+            # 'MEASUREMENT :' กับ '0.940 M3' อาจแยกกันหรือรวมเป็นบรรทัดเดียว ('MEASUREMENT : 1.000 M3')
+            mm = next((re.search(r'([\d,.]+)\s*M3\b', t, re.I) for y, x, t in tail
+                       if re.search(r'[\d,.]+\s*M3\b', t, re.I)), None)
+            meas = num(mm.group(1)) if mm else None
             marks = ' '.join(t for y, x, t in body if x < pkg_x - 5)
             qty_line = ' '.join(t for y, x, t in body if pkg_x - 5 <= x < desc_x - 5)
             desc = ' '.join(t for y, x, t in body if x >= desc_x - 5)
@@ -1741,16 +1775,42 @@ def parse_enter_layout_m(doc, bl_re, ent_annot):
             pkgtype = mq.group(2) if mq else ''
             if mq and mq.group(3):
                 desc = f'{mq.group(3)} {desc}'.strip()
-            rec = {**ent_annot.get(bl, {}), **page_annot.get(bl, {})}
-            combined = f'{marks} {desc}'.strip()
-            ENT[bl] = {
-                'bl': bl, 'cons': cons.strip(), 'cont': cont, 'pkgs': pkgs, 'pkgtype': pkgtype,
-                'gw': gw, 'meas': meas, 'marks': marks, 'desc': desc,
-                'status_raw': rec.get('status', '') or doc_status,
-                'transit_raw': rec.get('transit', '') or (combined if TRANSIT_RE.search(combined) else ''),
-                'dg': rec.get('dg', '') or find_dg(combined),
-                'reefer': rec.get('reefer', '') or find_temp(combined),
-            }
+            ENT[bl] = {'bl': bl, 'cons': cons.strip(), 'cont': cont, 'pkgs': pkgs, 'pkgtype': pkgtype,
+                       'gw': gw, 'meas': meas, 'marks': marks, 'desc': desc}
+        # FreeText ใต้เส้นคั่นสุดท้ายของหน้า (ข้างยอด Total) = ของทั้งฉบับ: ข้อความ STATUS ใช้กับทุก B/L,
+        # ตัวเลขน้ำหนัก/ปริมาตรที่แก้ยอดรวมไม่ใช่ของ B/L ใด
+        for y, t in annots:
+            if y > last_sep and not re.match(r'^[\d,.]+\s*(KGS?|KGM|M3|CBM|MTQ)\.?$', t, re.I) and t not in doc_status:
+                doc_status.append(t)
+        # แถวที่เหลือหลังเส้นคั่นสุดท้าย (ยังไม่มี CUSTOMS B/L NO) ยกไปหน้าถัดไป — ยกเว้นหน้าที่มียอด Total แล้ว
+        if not any(re.match(r'^Total\s+Packages', t, re.I) for y, x, t in items):
+            carry = [(y - 5000, x, t) for y, x, t in items
+                     if y > last_sep + 2 and not re.match(r'^CONTINUE\s+NEXT\s+PAGE', t, re.I)]
+    doc_status = ' '.join(doc_status)
+    for bl, r in ENT.items():
+        rec = dict(ent_annot.get(bl, {}))
+        for t in block_annot.get(bl, []):
+            mw = re.match(r'^([\d,.]+)\s*(KGS?|KGM)\.?$', t, re.I)
+            mv = re.match(r'^([\d,.]+)\s*(M3|CBM|MTQ)\.?$', t, re.I)
+            if mw:
+                r['gw'] = num(mw.group(1))     # น้ำหนักที่ลูกค้าแก้ด้วยสีแดง ทับค่าที่พิมพ์ไว้
+            elif mv:
+                r['meas'] = num(mv.group(1))
+            elif DG_RE.search(t):
+                rec['dg'] = find_dg(t)
+            elif re.search(r'REEFER|TEMP|อุณหภูมิ', t, re.I):
+                rec['reefer'] = find_temp(t)
+            elif TRANSIT_RE.search(t):
+                rec['transit'] = t
+            else:
+                rec['status'] = (rec.get('status', '') + ' ' + t).strip()
+        combined = f"{r['marks']} {r['desc']}".strip()
+        r.update({
+            'status_raw': rec.get('status', '') or doc_status,
+            'transit_raw': rec.get('transit', '') or (combined if TRANSIT_RE.search(combined) else ''),
+            'dg': rec.get('dg', '') or find_dg(combined),
+            'reefer': rec.get('reefer', '') or find_temp(combined),
+        })
     return ENT, len(ENT), n_anchor
 
 
@@ -1846,6 +1906,9 @@ def parse_enter_layout_d(doc, bl_re, ent_annot):
                 # ฟอนต์บางไฟล์เพี้ยนอีกแบบ ('เรรงเปปดตตเขตาโกดดงดรวน') — จับจากโครงพยัญชนะแทน
                 if re.search(r'เร.งเป.ดต.{1,2}เข.าโกด.งด.วน', head_status):
                     head_status = 'เร่งเปิดตู้เข้าโกดังด่วน'
+                # '*** ลากตู้ ***' ถอดออกมาเป็น 'ลากตต' / 'ลากตตต' (Handle Inter)
+                elif re.fullmatch(r'ลาก\s*ต{1,3}', head_status):
+                    head_status = 'ลากตู้'
             break
 
     ENT, n_anchor = {}, 0
@@ -1868,14 +1931,16 @@ def parse_enter_layout_d(doc, bl_re, ent_annot):
         anchors.sort()
         if not anchors:
             continue
-        tot_y = min((y for y, x, t in items if re.match(r'^TOTAL\b', t, re.I)), default=None)
+        # แถวยอดรวมท้ายตาราง 'TOTAL 205 PACKAGES' — ต้องมีตัวเลขตามหลัง ไม่งั้นไปตัดที่ MARKS 'TOTAL QUANTITY:'
+        tot_y = min((y for y, x, t in items if re.match(r'^TOTAL\s+[\d,.]+\s', t, re.I)), default=None)
         for idx, (ay, bl) in enumerate(anchors):
             n_anchor += 1
             y_end = anchors[idx + 1][0] if idx + 1 < len(anchors) else 1e9
             if tot_y is not None and ay < tot_y < y_end:
                 # Handle Inter: ยอดรวม '12,437.740 KGS.' อยู่สูงกว่าบรรทัด TOTAL ~4pt — ตัดก่อนถึง 6pt
                 y_end = tot_y - 6 if handle else tot_y
-            band = [(y, x, t) for y, x, t in items if ay - 2 <= y < y_end]
+            # เผื่อ 2 pt ทั้งต้นและท้ายบล็อก — บรรทัดแรกของบล็อกถัดไปอยู่ y เดียวกับเลข B/L ของมัน ต่างกันแค่ทศนิยม
+            band = [(y, x, t) for y, x, t in items if ay - 2 <= y < y_end - 2]
 
             marks = ' '.join(t for y, x, t in band if _LD_BL_X_MAX <= x < MARKS_MAX)
             # QUANTITY อาจถูกตัดเป็น 2 บรรทัด ('203' / 'CARTONS') — ต่อทุกบรรทัดในคอลัมน์ก่อนแยกจำนวน/ชนิด
@@ -1924,7 +1989,7 @@ def parse_enter_layout_d(doc, bl_re, ent_annot):
 
 # ═══════════ 2i) ENTER.pdf — เลย์เอาต์แบบที่ 9: 'AMENDMENT' ของ UNION WORLD SHIPPING ═══════════
 # หัวตารางเหมือน AGN (B/L CHANGE NO.) แต่มีคอลัมน์ 'HB/L NO' ขวาสุด และตำแหน่งคอลัมน์ต่างกัน:
-#   B/L ~32 (ฐาน 'HASLC0126343042' + ท้าย '8A' บรรทัดล่าง) | MARKS ~116 | QUANTITY ~263 |
+#   B/L ~32 (ฐาน 'HASL00000000000' + ท้าย '8A' บรรทัดล่าง) | MARKS ~116 | QUANTITY ~263 |
 #   DESCRIPTION ~348 | CONSIGNEE ~490 | KGS/M3 ~617-642 | HB/L ~692: เลข HB/L แล้วเลขตู้ (คั่นด้วย ','
 #   และตัดบรรทัดกลางเลขตู้ได้) แล้ว 'STATUS = CY' (บางบล็อกค่า STATUS เป็นภาษาไทยบรรทัดถัดไป)
 # ยอดรวมท้ายเอกสาร: 'TOTAL' / '216 PACKAGE(S)' / 'G.W 261,498.000 KGS.' / '506.487 M3.'
@@ -1955,8 +2020,10 @@ def parse_enter_layout_i(doc, bl_re, ent_annot):
         for idx, (ay, bl) in enumerate(anchors):
             n_anchor += 1
             y_end = anchors[idx + 1][0] if idx + 1 < len(anchors) else 1e9
+            # 'G.W … KGS.' ของแถว TOTAL อยู่สูงกว่าคำ 'TOTAL' ~3pt — ตัดบล็อกสุดท้ายก่อนถึง TOTAL 8pt
+            # ไม่งั้นยอดรวมทั้งฉบับไหลเข้าช่อง CONSIGNEE ของ B/L สุดท้าย (SAWASDEE SPICA 2610S, 2026-11-02)
             if tot_y is not None and ay < tot_y < y_end:
-                y_end = tot_y
+                y_end = tot_y - 8
             band = [(y, x, t) for y, x, t in items if ay - 2 <= y < y_end]
             col = lambda lo, hi: [t for y, x, t in band if lo <= x < hi]
             marks = ' '.join(col(_LI_BL_X_MAX, _LI_MARKS_MAX))
@@ -1972,8 +2039,11 @@ def parse_enter_layout_i(doc, bl_re, ent_annot):
             if si is not None:
                 status = re.sub(r'^STATUS\s*=?\s*', '', hbl[si], flags=re.I).strip() or ' '.join(hbl[si + 1:])
                 status = status.replace('ҟ', '้').replace(' ', '') if re.search('[฀-๿]', status) else status
-            # เลขตู้อยู่ระหว่างเลข HB/L กับ STATUS — ต่อบรรทัดก่อน (เลขตู้ถูกตัดกลาง) แล้วค่อยแยกด้วย ','
-            cont_txt = ''.join(t for t in hbl[:si] if not re.search(r'UW$|^[A-Z]$', t) or CONT_RE.fullmatch(t))
+            # เลขตู้อยู่ระหว่างเลข HB/L กับ STATUS — เริ่มที่บรรทัดแรกที่ขึ้นต้นเป็นเลขตู้ (เลข HB/L ลงท้ายได้หลายแบบ
+            # เช่น '...UW'+'S' หรือ '...-AU'+'WS') ต่อบรรทัดก่อน (เลขตู้ถูกตัดกลาง) แล้วค่อยแยกด้วย ','
+            pre = hbl[:si] if si is not None else hbl
+            ci = next((i for i, t in enumerate(pre) if re.match(r'^[A-Z]{4}\d', t)), len(pre))
+            cont_txt = ''.join(pre[ci:])
             conts = [c for c in cont_txt.split(',') if CONT_RE.fullmatch(c.strip())]
             mq = _LD_QTY_RE.match(qty_line)
             rec = ent_annot.get(bl, {})
@@ -1994,7 +2064,7 @@ def parse_enter_layout_i(doc, bl_re, ent_annot):
 # ═══════════════ 2k) ENTER.pdf — เลย์เอาต์แบบที่ 11: 'AMENDMENT' FM-CSI-01 (UNITEX / Planet) ═══════════════
 # หัวตาราง: B/L CHANGE NO. ~31 | MARKS & NUMBERS ~118 | QUANTITY ~263 | DESCRIPTION ~349 | CONSIGNEE ~490 |
 #           GROSS WEIGHT ~606-636 (KGS. แล้ว M3 บรรทัดล่าง) | HB/L NO ~694
-# คอลัมน์ MARKS = เครื่องหมาย แล้ว 'CNTR NO.:' / "SKLU6020052/20'GP" / 'STATUS: CY' ต่อท้าย (ไม่ใช่ marks)
+# คอลัมน์ MARKS = เครื่องหมาย แล้ว 'CNTR NO.:' / "SKLU3590717/20'GP" / 'STATUS: CY' ต่อท้าย (ไม่ใช่ marks)
 _LK_BL_X_MAX, _LK_MARKS_MAX, _LK_QTY_MAX, _LK_DESC_MAX, _LK_CONS_MAX, _LK_GW_MAX = 100, 255, 340, 485, 600, 688
 
 
@@ -2054,6 +2124,110 @@ def parse_enter_layout_k(doc, bl_re, ent_annot):
                 'reefer': rec.get('reefer', '') or find_temp(combined),
             }
     return ENT, len(ENT), n_anchor
+
+
+# ═══════════ 2e) ENTER.pdf — เลย์เอาต์แบบที่ E: 'CUSTOMS IMPORT MANIFEST' ของ Shipco Transport ═══════════
+# คอลัมน์ (x0 โดยประมาณ): ACTUAL CONSIGNEE ~16 | CUSTOMS BL/ARN NUMBER/DESTINATION (เลข B/L ย่อย) ~138 |
+# MARKS & NUMBERS ~206 | PIECES (จำนวน) ~277 | PACKAGING+DESCRIPTION OF GOODS ~320 | WEIGHT ~455 | VOLUME ~519.
+# จุดสำคัญ: เลข B/L ทุกบล็อก (รวมบล็อกฐาน) ถูกพิมพ์แยกเป็น "ท่อนฐานที่ขาดตัวท้าย" กับ "ตัวท้าย 1-2 ตัว" คนละบรรทัด
+# ในคอลัมน์เดียวกันเสมอ (เช่น 'HASL00000000000' แล้ว '0' บรรทัดถัดไปสำหรับบล็อกฐาน, '0A' สำหรับบล็อกย่อยแรก)
+# — ต้องต่อ 2 บรรทัดแรกของคอลัมน์นี้เข้าด้วยกันเสมอ ตัว fallback ทั่วไปมองทีละบรรทัดจึงต่อไม่ได้
+_LE_CONS_MAX = 130   # x0 < 130 = คอลัมน์ ACTUAL CONSIGNEE
+_LE_BL_MAX = 195     # 130-195 = คอลัมน์ CUSTOMS BL / ARN NUMBER / DESTINATION
+_LE_MARKS_MAX, _LE_PIECES_MAX, _LE_DESC_MAX, _LE_WEIGHT_MAX = 265, 310, 448, 512
+_LE_ANCHOR_RE = re.compile(r'^CUSTOMS\s*BL$', re.I)
+_LE_CONS_LBL_RE = re.compile(r'^ACTUAL\s*CONSIGNEE$', re.I)
+_LE_ARN_LBL_RE = re.compile(r'^ARN\s*NUMBER$', re.I)
+_LE_DEST_LBL_RE = re.compile(r'^DESTINATION$', re.I)
+
+
+def parse_enter_layout_e(doc, bl_re, ent_annot):
+    """คืน (records:dict[bl->rec], n_success, n_anchor, declared). anchor = คำว่า 'CUSTOMS BL' ที่พิมพ์ซ้ำทุกบล็อก
+       (อยู่แถวบนสุดของบล็อก ก่อนบรรทัด 'ACTUAL CONSIGNEE' ของบล็อกเดียวกันเล็กน้อย).
+       ไฟล์ ENTER หนึ่งไฟล์อาจรวมหลายเอกสาร (หลายตู้ ต่อกันหลายหน้า และอาจมีสำเนาซ้ำ/ฉบับ REVISED ของเอกสารเดิม)
+       — เลขตู้พิมพ์ครั้งเดียวที่หัวหน้าแรกของแต่ละเอกสาร ('CONTAINER NUMBER' + ค่าอยู่บรรทัดถัดลงมา) ใช้กับทุก
+       B/L ของเอกสารนั้นจนกว่าจะเจอหัวเอกสารใหม่ ; ยอดรวมท้ายเอกสาร ('TOTAL' ที่คอลัมน์ซ้ายสุด) รวมเฉพาะ
+       "ตู้ละ 1 ครั้ง" (สำเนาซ้ำของตู้เดิมไม่นับซ้ำ). STATUS มักเป็น FreeText ครั้งเดียวทั้งฉบับ ('...-ทุกBL')
+       ซึ่งจัดการใน parse_enter() ผ่าน doc_wide แล้ว."""
+    full_text_upper = '\n'.join(doc[p].get_text() for p in range(doc.page_count)).upper()
+    if 'ACTUAL CONSIGNEE' not in full_text_upper or 'ARN NUMBER' not in full_text_upper:
+        return {}, 0, 0, {}
+
+    ENT, n_anchor, n_ok = {}, 0, 0
+    cur_cont = ''
+    doc_totals = {}     # ตู้ -> (จำนวนชิ้น, น้ำหนัก, ปริมาตร) ของเอกสารนั้น (ตู้ละ 1 ครั้ง)
+    for p in range(doc.page_count):
+        # PyMuPDF ดึงข้อความของ FreeText annotation (ที่ลูกค้าเขียนทับ เช่น '***as attn***', '**REVISED**', เลขลำดับเอกสาร)
+        # ปนมากับข้อความหน้ากระดาษด้วย — ตัดบรรทัดที่อยู่ในกรอบ annotation ออก ไม่ให้ไปปนใน MARKS/DESCRIPTION
+        ann = [(a.rect, re.sub(r'\s+', ' ', a.info.get('content', '')).strip()) for a in (doc[p].annots() or [])
+               if a.type[1] == 'FreeText']
+
+        def _in_annot(y, x, t):
+            return any(r.x0 - 2 <= x <= r.x1 + 2 and r.y0 - 2 <= y <= r.y1 + 2 and t in txt for r, txt in ann if txt)
+
+        raw = [(y, x, t) for y, x, t in _page_lines(doc[p])
+               if not re.search(r'©|All rights reserved', t, re.I) and not _in_annot(y, x, t)]
+        raw.sort(key=lambda r: (round(r[0], 1), r[1]))
+
+        cont_lbl = next(((y, x) for y, x, t in raw if re.match(r'^CONTAINER\s*NUMBER$', t, re.I)), None)
+        if cont_lbl:    # หน้าแรกของเอกสารใหม่ — เปลี่ยนตู้
+            ly, lx = cont_lbl
+            below = sorted((y, t) for y, x, t in raw if abs(x - lx) < 5 and y > ly)
+            cm = CONT_RE.search(below[0][1]) if below else None
+            cur_cont = cm.group(0) if cm else ''
+
+        # 'TOTAL' ของแถวยอดรวมท้ายเอกสารอยู่คอลัมน์ซ้ายสุดเท่านั้น — คำว่า TOTAL ในคอลัมน์ MARKS ของบล็อกใดบล็อกหนึ่ง
+        # ('TOTAL G.W/T : ... KGS') ต้องไม่ถูกตัดเป็นท้ายเอกสาร ไม่งั้นบล็อกที่เหลือใต้มันหายไปทั้งหมด
+        tot_i = next((i for i, (_, x, t) in enumerate(raw) if x < _LE_CONS_MAX and t.strip().upper() == 'TOTAL'), None)
+        if tot_i is not None:
+            foot = [t for _, _, t in raw[tot_i:]]
+            raw = raw[:tot_i]    # แถวยอดรวมท้ายเอกสาร ต้องไม่ปนเข้าบล็อกสุดท้าย
+            ftxt = ' '.join(foot)
+            mp = next((t for t in foot if re.fullmatch(r'[\d,]+', t)), None)
+            mm_ = re.search(r'([\d,.]+)\s*CBM', ftxt, re.I)
+            mg_ = re.search(r'([\d,.]+)\s*KGS', ftxt, re.I)
+            if mp and mm_ and mg_ and cur_cont not in doc_totals:
+                doc_totals[cur_cont] = (int(mp.replace(',', '')), float(mg_.group(1).replace(',', '')),
+                                        float(mm_.group(1).replace(',', '')))
+        starts = [i for i, (_, x, t) in enumerate(raw)
+                  if _LE_CONS_MAX <= x < _LE_BL_MAX and _LE_ANCHOR_RE.match(t)]
+        for si, i0 in enumerate(starts):
+            end_i = starts[si + 1] if si + 1 < len(starts) else len(raw)
+            band = raw[i0:end_i]
+            n_anchor += 1
+            bl_col = [t for _, x, t in band if _LE_CONS_MAX <= x < _LE_BL_MAX
+                      and not _LE_ANCHOR_RE.match(t) and not _LE_ARN_LBL_RE.match(t) and not _LE_DEST_LBL_RE.match(t)]
+            if len(bl_col) < 2:
+                continue
+            bl = (bl_col[0] + bl_col[1]).strip()
+            if not bl_re.match(bl):
+                continue
+            n_ok += 1
+            cons = ' '.join(t for _, x, t in band if x < _LE_CONS_MAX and not _LE_CONS_LBL_RE.match(t))
+            marks = ' '.join(t for _, x, t in band if _LE_BL_MAX <= x < _LE_MARKS_MAX)
+            pieces_line = next((t for _, x, t in band if _LE_MARKS_MAX <= x < _LE_PIECES_MAX), '')
+            pkg_desc = [t for _, x, t in band if _LE_PIECES_MAX <= x < _LE_DESC_MAX]
+            pkgtype = pkg_desc[0] if pkg_desc else ''
+            desc = ' '.join(pkg_desc[1:])
+            weight_line = next((t for _, x, t in band if _LE_DESC_MAX <= x < _LE_WEIGHT_MAX), '')
+            meas_line = next((t for _, x, t in band if x >= _LE_WEIGHT_MAX), '')
+            rec = ent_annot.get(bl, {})
+            combined = f'{marks} {desc}'.strip()
+            if bl in ENT:       # สำเนาซ้ำ/ฉบับแก้ไขของ B/L เดิม — ใช้ฉบับแรกที่พบ
+                continue
+            ENT[bl] = {
+                'bl': bl, 'cons': cons.strip(), 'cont': cur_cont, 'pkgs': pkgnum(pieces_line), 'pkgtype': pkgtype,
+                'gw': num(weight_line), 'meas': num(meas_line), 'marks': marks.strip(), 'desc': desc.strip(),
+                'status_raw': rec.get('status', ''),
+                'transit_raw': rec.get('transit', '') or (desc if TRANSIT_RE.search(desc) else ''),
+                'dg': rec.get('dg', '') or find_dg(combined),
+                'reefer': rec.get('reefer', '') or find_temp(combined),
+            }
+    declared = {}
+    if doc_totals:
+        declared = {'pkg': sum(v[0] for v in doc_totals.values()), 'gw': round(sum(v[1] for v in doc_totals.values()), 3),
+                    'meas': round(sum(v[2] for v in doc_totals.values()), 3)}
+    return ENT, n_ok, n_anchor, declared
 
 
 # ═══════════════════ 2b) ENTER.pdf — fallback ทั่วไปเมื่อไม่ตรงทั้ง layout A และ B ═══════════════════
@@ -2267,13 +2441,6 @@ def build_report(MAN, ENT, vessel, man_declared, ent_declared, outpath):
     TOT = {'pe': 0, 'pm': 0, 'ge': 0.0, 'gm': 0.0, 'me': 0.0, 'mm': 0.0,
            'pke': {}, 'pkm': {}, 'cte': {}, 'ctm': {}, 'st_bad': 0, 'transit': 0, 'dg': 0, 'reefer': 0,
            'shed_bad': 0, 'dest_bad': 0, 'mv_bad': 0, 'mv_review': 0, 'tax_bad': 0}
-    # กฎ: แจ้งผลเฉพาะ B/L ที่มีใน ENTER — B/L อื่นของ M/F ทั้งลำเรือไม่ลงผล และไม่ใช้ GRAND TOTAL ทั้งลำ
-    # (B/L ที่มีใน ENTER แต่ไม่มีใน MANIFEST ยังแจ้งวิกฤตเหมือนเดิม)
-    _skipped_mf = [b for b in MAN if b not in ENT]
-    if _skipped_mf:
-        MAN = {b: r for b, r in MAN.items() if b in ENT}
-        man_declared = None
-        print(f'ไม่ลงผล B/L ของ MANIFEST ที่ไม่มีใน ENTER {len(_skipped_mf)} B/L')
     sub = sorted(MAN, key=lambda b: (len(b), b))
 
     for bl in sub:
@@ -2374,7 +2541,8 @@ def build_report(MAN, ENT, vessel, man_declared, ent_declared, outpath):
 
         # PACKAGING (ชนิดบรรจุภัณฑ์)
         ke, km = canon_pkg(e['pkgtype']), canon_pkg(m['pkg_hdr'])
-        pg_ok = bool(ke and km and (ke == km or ((ke in km or km in ke) and ('WOODEN' in ke) == ('WOODEN' in km))))
+        pg_ok = bool(ke and km and (ke == km or ((ke in km or km in ke)
+                                                  and ('WOODEN' in ke) == ('WOODEN' in km))))
         mk(10, pg_ok); mk(12, pg_ok)
         if not pg_ok:
             notes.append(f"PACKAGING ไม่ตรง (ENTER {ke or e['pkgtype'] or '-'} / "
@@ -2774,7 +2942,9 @@ def main(argv=None):
     ap.add_argument('--outdir', default=None, help='โฟลเดอร์ผลลัพธ์ (ค่าเริ่มต้น: โฟลเดอร์เดียวกับ --indir)')
     ap.add_argument('--shed', default='', help='SHED NO. ที่ต้องเป็นสำหรับงานนี้ เช่น 0141 (ทุก B/L ยกเว้น LAOS)')
     ap.add_argument('--only-enter', action='store_true',
-                    help='ใช้ MANIFEST ทั้งลำ แต่รายงานเฉพาะ B/L ที่อยู่ใน ENTER (ไม่เทียบ GRAND TOTAL ทั้งลำ)')
+                    help='(ค่าเริ่มต้นแล้ว ตั้งแต่ 2026-11-06) รายงานเฉพาะ B/L ที่อยู่ใน ENTER')
+    ap.add_argument('--all', action='store_true',
+                    help='แสดงทุก B/L ใน M/F (ค่าเริ่มต้น: เฉพาะ B/L ที่มีใน ENTER)')
     a = ap.parse_args(argv)
     global EXPECTED_SHED
     ms = re.search(r'\d{3,4}', a.shed or '')
@@ -2818,11 +2988,15 @@ def main(argv=None):
     if not MAN:
         sys.exit('!! อ่าน B/L จาก MANIFEST ไม่ได้เลย — ตรวจว่ารูปแบบไฟล์ตรงกับที่ parse_manifest() คาดไว้หรือไม่')
 
-    # MANIFEST ทั้งลำ แต่ ENTER เป็นของลูกค้ารายเดียว: ตัด B/L ของรายอื่นออก และไม่ใช้ GRAND TOTAL ทั้งลำ
-    if a.only_enter:
+    # กฎผู้ใช้ (2026-11-06, ทุกงาน EDI/check MF): แจ้งผลเฉพาะ B/L ที่มีในเอกสาร ENTER — B/L อื่นใน M/F
+    # (MANIFEST ทั้งลำ) ไม่ต้องลงผลการตรวจ และไม่ใช้ GRAND TOTAL ทั้งลำ (B/L ที่มีใน ENTER แต่ไม่มีใน M/F ยังขึ้น
+    # แถวแดงวิกฤตตามเดิม) — ใช้ --all เพื่อแสดงทั้งลำ
+    if ENT and not a.all:
+        hidden = [bl for bl in MAN if bl not in ENT]
         MAN = {bl: rec for bl, rec in MAN.items() if bl in ENT}
-        man_declared = None
-        print(f'--only-enter: เหลือ {len(MAN)} B/L ที่อยู่ใน ENTER')
+        if hidden:
+            man_declared = None
+            print(f'ℹ️  แสดงเฉพาะ B/L ที่มีใน ENTER — ไม่ลงผล B/L อื่นใน M/F {len(hidden)} ใบ (ใช้ --all เพื่อแสดงทั้งลำ)')
 
     stats = build_report(MAN, ENT, vessel, man_declared, ent_declared, outpath)
 
